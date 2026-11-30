@@ -1,0 +1,308 @@
+{
+ "note": "VDN-H3 权重清单，逐个带 sha256。数据取自参考项目 FlashML-org/FreeVideo 的 freevideo_engine/model_files.json（2026-11-29 main）。`MiniMaxAI/MiniMax-H3` 只取 processor/ 与 text_encoder/config.json 共 11.5 MB —— t8star 的 NVFP4 单文件只包含权重，没有分词器；没有这 8 个文件，编码器连第一步 `Qwen3VLProcessor.from_pretrained` 都过不了。",
+ "repos": {
+  "OpenVDN/vdn-minimax-h3": {
+   "role": "主干 14 shard + 视频/音频 VAE + 8 步蒸馏 adapter"
+  },
+  "t8star/Vdn-Minimax-H3-Comfy": {
+   "role": "文本编码器（NVFP4 AWQ 量化，15.69 GB）"
+  },
+  "LBH-123-AI/Minimax_h3_latent_Upscaler": {
+   "role": "latent 超分（两遍采样的第二遍）"
+  },
+  "MiniMaxAI/MiniMax-H3": {
+   "role": "分词器 + 编码器 config（11.5 MB，构建 Qwen3VL 架构与 tokenize 必需）"
+  }
+ },
+ "totalBytes": 99155907732,
+ "files": [
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "LICENSE",
+   "bytes": 17604,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/LICENSE",
+   "bytes": 17604,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/README.md",
+   "bytes": 38391,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/audio_scheduler/scheduler_config.json",
+   "bytes": 96,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/audio_vae/config.json",
+   "bytes": 2271,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/audio_vae/diffusion_pytorch_model.safetensors",
+   "bytes": 605429340,
+   "sha256": "52c59e67ba8de5477c81bfbced0327aabf500f1bfdeefd5ee754529241cb26cb"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/model_index.json",
+   "bytes": 2936,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/modular_model_index.json",
+   "bytes": 2935,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/scheduler/scheduler_config.json",
+   "bytes": 97,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/config.json",
+   "bytes": 546,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00001-of-00014.safetensors",
+   "bytes": 4825958704,
+   "sha256": "2d847200c45c09dd7f973c1b096663068408ef851ee0b3711d059b6dc5dcd028"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00002-of-00014.safetensors",
+   "bytes": 4702158032,
+   "sha256": "2c4d362eddd2802180ac9c744849eb9ba8d9c8b984bdf9822cb02ed004b29184"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00003-of-00014.safetensors",
+   "bytes": 4933368192,
+   "sha256": "949c5aafbbfa5654da730a6a7fafd75adb164d0857b095a30e8bb6d390887d69"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00004-of-00014.safetensors",
+   "bytes": 4567069608,
+   "sha256": "eef7616790105ee839766bb2027203bf2c0d87c6aa038dca84145a8675f5ce28"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00005-of-00014.safetensors",
+   "bytes": 4702158080,
+   "sha256": "43fdf42d638e8bc6745f713fae80c93bb301807a1a5ae7249344ce28e202a494"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00006-of-00014.safetensors",
+   "bytes": 4933368232,
+   "sha256": "6442510b34d173653f0cce5c964b935395a8f7accf0b9cc0aa31aec59805239d"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00007-of-00014.safetensors",
+   "bytes": 4567069608,
+   "sha256": "29f48f535c91dac76496ca821eeb16ca24bc4caf3f0cae8b920a89b1f966da6d"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00008-of-00014.safetensors",
+   "bytes": 4702158080,
+   "sha256": "c711b096c764bd60f0b8b6ad49518bfab6d614fb788c725add8741c0674a4cd8"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00009-of-00014.safetensors",
+   "bytes": 4933368232,
+   "sha256": "44428defe3976cbb87635ad200b958199e739986697cd29fdf27aeb7294b5944"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00010-of-00014.safetensors",
+   "bytes": 4567069608,
+   "sha256": "3d44939c374c9da382e9c6877e1946adf7b84e08c7a881c068f228d6849411c9"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00011-of-00014.safetensors",
+   "bytes": 4702158080,
+   "sha256": "224d24430b58127a5577721084e0e704a0e74ec96dd7c35bc6fc0994ebd87c33"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00012-of-00014.safetensors",
+   "bytes": 4933368232,
+   "sha256": "48fa2bd8fe134eef565ab2464f1c2589a6657cba0d14283dfc06b532f8961f3c"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00013-of-00014.safetensors",
+   "bytes": 4567069608,
+   "sha256": "be5b4b1809f9d546ffd4b3fcf41e5c1e02b819125caa6bc105c109b04c051bd3"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model-00014-of-00014.safetensors",
+   "bytes": 4644161920,
+   "sha256": "8fbd5e6c1fb1df7ce988ca90f3d59e7610e465c7517e4b344eda4a214ba4b97d"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/transformer/diffusion_pytorch_model.safetensors.index.json",
+   "bytes": 64488,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/vae/config.json",
+   "bytes": 2011,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/vae/diffusion_pytorch_model-00001-of-00003.safetensors",
+   "bytes": 5061033024,
+   "sha256": "72f4c6be84ac0674f27398cde991dd9d719762f3952c4921aa66b2ce542f6374"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/vae/diffusion_pytorch_model-00002-of-00003.safetensors",
+   "bytes": 4955986528,
+   "sha256": "2e05e8bc23fa4071043e17fd242be8acd0685e781a43987432b2eae925be4198"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/vae/diffusion_pytorch_model-00003-of-00003.safetensors",
+   "bytes": 398539336,
+   "sha256": "c05d6ac4b1a33de372799d708531da6320f6a3ce6d1ce6d895e770988e004a39"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "h3-base/vae/diffusion_pytorch_model.safetensors.index.json",
+   "bytes": 74228,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "stage-dmd-step-250/adapters/default/adapter_config.json",
+   "bytes": 415,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "stage-dmd-step-250/adapters/default/adapter_model.safetensors",
+   "bytes": 334026912,
+   "sha256": "58558fef506f88bb41649242de9b9b3a365da806b51b2e96afbbe1625222058a"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "stage-dmd-step-250/adapters/turbo/adapter_config.json",
+   "bytes": 22264,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "stage-dmd-step-250/adapters/turbo/adapter_model.safetensors",
+   "bytes": 851452696,
+   "sha256": "24fc93c82fe84dc45d0627f4e72c637bc387d282ba18f60ed3b7f8c81089392c"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "stage-dmd-step-250/linear_branch/config.json",
+   "bytes": 465,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "stage-dmd-step-250/linear_branch/model.safetensors",
+   "bytes": 4279428112,
+   "sha256": "dec6981c7874f5b3bc92d1a02e256b673a3b3499dc1a124714bb3b19da602855"
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "stage-dmd-step-250/metadata.json",
+   "bytes": 463,
+   "sha256": null
+  },
+  {
+   "repo": "OpenVDN/vdn-minimax-h3",
+   "path": "stage-dmd-step-250/model_spec.json",
+   "bytes": 25705,
+   "sha256": null
+  },
+  {
+   "repo": "t8star/Vdn-Minimax-H3-Comfy",
+   "path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+   "bytes": 15687142551,
+   "sha256": "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6"
+  },
+  {
+   "repo": "LBH-123-AI/Minimax_h3_latent_Upscaler",
+   "path": "minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
+   "bytes": 690592672,
+   "sha256": "043e5a48e161610ef6c3ea974645220354d06fa618abca15f76d084812eb55c2"
+  },
+  {
+   "repo": "MiniMaxAI/MiniMax-H3",
+   "path": "processor/chat_template.json",
+   "bytes": 5499,
+   "sha256": "5c72a170d2a4a1a3bc5adad2e689ae28138a9700e5b8c96c0266331e86c0acce"
+  },
+  {
+   "repo": "MiniMaxAI/MiniMax-H3",
+   "path": "processor/merges.txt",
+   "bytes": 1671839,
+   "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+  },
+  {
+   "repo": "MiniMaxAI/MiniMax-H3",
+   "path": "processor/preprocessor_config.json",
+   "bytes": 390,
+   "sha256": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"
+  },
+  {
+   "repo": "MiniMaxAI/MiniMax-H3",
+   "path": "processor/tokenizer.json",
+   "bytes": 7032403,
+   "sha256": "a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7"
+  },
+  {
+   "repo": "MiniMaxAI/MiniMax-H3",
+   "path": "processor/tokenizer_config.json",
+   "bytes": 11003,
+   "sha256": "a07e942ac874baa13758de8d1fbdb186683cc03416b5589e1b6671c6b3057c68"
+  },
+  {
+   "repo": "MiniMaxAI/MiniMax-H3",
+   "path": "processor/video_preprocessor_config.json",
+   "bytes": 385,
+   "sha256": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
+  },
+  {
+   "repo": "MiniMaxAI/MiniMax-H3",
+   "path": "processor/vocab.json",
+   "bytes": 2776833,
+   "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+  },
+  {
+   "repo": "MiniMaxAI/MiniMax-H3",
+   "path": "text_encoder/config.json",
+   "bytes": 1474,
+   "sha256": "d2dd0c60d01b9e195d9447c52da61c7302d28828524914c044d9c6e1b81d0427"
+  }
+ ]
+}

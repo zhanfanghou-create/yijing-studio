@@ -19,6 +19,23 @@ HyperFlow H3 Flash 是 MiniMax-H3 的**压缩少步版**（13.7B / 官方约 31B
   HyperFlow  17n+5，124–362 帧（5.2–15 s @24 fps）
 所以硬塞进一个 worker 只会变成 if 森林，两边都难维护。
 
+⚠️ 当前状态（2026-11-29）
+-----------------------
+客户端已经把**视频主力档换成 VDN-H3**（参考项目 FlashML-org/FreeVideo 那套：
+OpenVDN 8 步蒸馏 + NVFP4 文本编码器，8 GB 显存 / 16 GB 内存起）。
+下载器、模型目录、驻留规划、耗时预估全部按 VDN-H3 走，
+但这个 worker **仍然只加载 HyperFlow**：
+
+  · VDN-H3 的权重布局是 `h3-base/`（diffusers 模块化管线）+ `stage-dmd-step-250/`
+    蒸馏 adapter + `text_encoder/` + `latent_upscaler/`；
+  · 它的 sampler 是 VDN 自己的 8 步轨迹，与 HyperFlow 的 4/6/8 步 convrot 不同；
+  · 两遍采样（半分辨率出预览 → latent 超分）在这条 worker 里没有实现。
+
+所以**别把 vdn-h3 的目录交给这个 worker**：它会在加载阶段就找不到
+`fl2va_int8_convrot/`。接入 VDN-H3 运行时是独立一项工作（要真卡 + 99 GB 权重），
+不在本文件范围内。`plan_offload()` 的判据已经换成 `exec_plan.py`（与客户端同源），
+这部分对两条路线都成立。
+
 用法（model-server 会这么调）：
     python flash_worker.py --job xx --status xx.json --out DIR --port 3911 \
         --model /root/models/hyperflow-h3-flash \
@@ -37,6 +54,12 @@ import threading
 import time
 import traceback
 from pathlib import Path
+
+# 与 wan_worker.py 同一条理由：低显存档是「权重进进出出」的负载，
+# 不开 expandable_segments 时分配器碎片会越攒越多，跑到第 N 步突然报
+# 「差 80 MiB」，而此时 nvidia-smi 上还有空闲 —— 那点空闲是被切碎的。
+# stream offload 每步都要换进换出，比逐参数 offload 更容易撞上这个问题。
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 FPS = 24
 # 帧规则：17n + 5。124 帧 = 5.17 s，362 帧 = 15.08 s（上游 `admit_max_frames` 认这个上限）。
@@ -128,21 +151,79 @@ def pick_base(base: str | None) -> str:
     )
 
 
-def plan_offload(want: str, vram_gb: float) -> str:
-    """offload 档位。
+def _ram_gb() -> float:
+    """此刻**可用**内存（GiB）。拿不到就返回 0，让调用方走保守兜底。
 
-    `auto` 交给上游会按显存门槛判定（none≥90GiB / model≥60GiB / stream 其余）。
-    本机 48 GB 卡会落到 stream —— 能用但慢。这里把 `auto` 显式化并在日志里写明，
-    因为「为什么这么慢」和「为什么没吃满显存」是两件事，得能一眼看到原因。
+    为什么不用总量：规划器要判断「剩下的块能不能全放主机内存」，
+    总量 32 GB 但只剩 4 GB 的机器，按总量算会得出「pinned 装得下」，
+    然后换入时被 OOM killer 干掉 —— 那种失败在日志里是「进程被杀」，查起来很绕。
+    """
+    try:
+        import psutil  # noqa: PLC0415
+
+        return psutil.virtual_memory().available / 2**30
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 2**20
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
+def plan_offload(want: str, vram_gb: float, ram_gb: float = 0.0) -> str:
+    """offload 档位：**由 `exec_plan` 的常驻块数反推**，不再看显存总量分档。
+
+    以前这里是 `vram>=90 → none / >=60 → model / 其余 stream`，
+    那是拿「卡有多大」当判据。但真正决定要不要搬的是
+    **「50 块里能常驻几块」**：一张 40 GB 卡遇上 32 GB 内存，
+    权重照样放不下，判成 `none` 就会在加载阶段 OOM；
+    反过来 80 GB 卡也可能被激活工作集挤掉几块。
+
+    判据统一到 `deploy/exec_plan.py`（与客户端 `src/shared/system.ts` 同一套公式，
+    由 `agent_scratch/_ref_align_check.cjs` 逐项比对两端输出）。映射关系：
+
+        常驻 50/50 且不流盘  → none    （全上卡，上游什么都不做）
+        常驻 ≥44 且不流盘    → model   （组件级：编码器用完回内存，主干常驻）
+        其余                 → stream  （按 block 换进换出，最省显存）
     """
     want = (want or "auto").strip().lower()
-    if want in ("none", "model", "stream"):
+    if want in ("none", "model", "stream", "blocks"):
         return want
-    if vram_gb >= 90:
-        return "none"
-    if vram_gb >= 60:
-        return "model"
-    return "stream"
+
+    try:
+        from exec_plan import plan as _plan  # 同目录（deploy/）
+        # 空闲显存按总量减 1 GiB 估：worker 启动时卡上只有桌面合成器，
+        # 拿 total 当 free 会把常驻块数算多，正是「规划器说放得下、加载时 OOM」的来源。
+        p = _plan(
+            vram_free_gb=max(0.0, vram_gb - 1.0),
+            ram_free_gb=ram_gb if ram_gb > 0 else max(16.0, vram_gb * 2),
+            arch="ada",
+        )
+        resident = p["blocks"]["resident"]
+        total = p["blocks"]["total"]
+        print(
+            f"[plan] 常驻 {resident}/{total} 块 · pinned {p['pinnedGB']} GB · "
+            f"槽位 {p['transferSlots']} · 流盘 {p['diskStream']} · VAE {p['vae']['resident']}/{p['vae']['total']}",
+            file=sys.stderr, flush=True,
+        )
+        if resident >= total:
+            return "none"
+        if resident >= 44 and not p["diskStream"]:
+            return "model"
+        return "stream"
+    except Exception as e:  # noqa: BLE001
+        # 规划器不可用不该让生成失败：退回按显存总量分档的老判据并明说
+        print(f"[plan] 规划器不可用（{type(e).__name__}: {e}），退回按显存总量分档",
+              file=sys.stderr, flush=True)
+        if vram_gb >= 90:
+            return "none"
+        if vram_gb >= 60:
+            return "model"
+        return "stream"
 
 
 class Ticker(threading.Thread):
@@ -219,6 +300,86 @@ def patch_triton_scope() -> str:
         return f"triton shim 跳过（{e!r}）"
 
 
+def takeover_blocks(pipe, torch, on_status, resident: int = 0):
+    """把 transformer 的权重调度从上游手里接过来（pinned + 每步搬运）。
+
+    返回 `BlockStreamer`；任何一步失败都返回 `None` 并说明原因 ——
+    优化没生效是可以接受的，任务因此失败不可以。
+
+    为什么要摘上游的 hook：两套 offload 同时生效时，各自都会在 forward 前后
+    搬一遍权重，搬运量翻倍，而且后跑的那套会覆盖前一套的指针。表现是
+    「显存没降、速度更慢」，但日志上一切正常 —— 属于最难查的那种。
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from block_stream import BlockStreamer  # noqa: PLC0415
+    except Exception as e:  # noqa: BLE001
+        on_status(f"block 调度模块不可用（{e!r}）")
+        return None
+
+    tgt = getattr(pipe, "transformer", None)
+    if tgt is None:
+        on_status("管线没有 transformer，跳过 block 接管")
+        return None
+
+    plan = BlockStreamer(tgt, device="cuda", verbose=False).plan()
+    if not plan["blocks"]:
+        on_status("未识别出 block 结构（自定义实现），继续用上游 offload")
+        return None
+    first = plan["groups"][0] if plan["groups"] else {"blockGB": 0}
+    on_status(
+        f"接管 block：{plan['blocks']} 块 / 单块 {first['blockGB']} GB / 合计 {plan['totalGB']} GB"
+    )
+
+    st = BlockStreamer(tgt, device="cuda", resident=resident, prefetch=1, verbose=True)
+    try:
+        if not st.takeover():
+            return None
+    except Exception as e:  # noqa: BLE001
+        print(f"[block] 接管失败：{e!r}", file=sys.stderr, flush=True)
+        try:
+            st.detach()
+        except Exception:
+            pass
+        on_status(f"接管失败（{type(e).__name__}），继续用上游 offload")
+        return None
+
+    # 摘上游 hook：先走官方 API（diffusers 会把 add_hook 注册的都登记在册），
+    # 再数一遍残留。残留不静默清除 —— 有些 hook 不是搬权重的（比如 attention
+    # mask 注入），一律删掉会把结果改错；这里只报警，让人知道有两套在跑。
+    removed = 0
+    f = getattr(pipe, "remove_all_hooks", None)
+    if callable(f):
+        try:
+            f()
+            removed += 1
+        except Exception as e:  # noqa: BLE001
+            print(f"[block] remove_all_hooks 失败：{e!r}", file=sys.stderr, flush=True)
+
+    ours = {h.id for h in st._handles}
+    leftovers = 0
+    for blk in st._blocks:
+        for store in (blk._forward_pre_hooks, blk._forward_hooks):
+            leftovers += sum(1 for hid in store if hid not in ours)
+    if leftovers:
+        print(
+            f"[block] 警告：block 上仍有 {leftovers} 个非本模块的 hook（可能是上游的 stream 管理），"
+            f"两套同时生效会让搬运量翻倍。设 YJ_BLOCK_STRIP=1 可强制清除。",
+            file=sys.stderr,
+            flush=True,
+        )
+        if (os.environ.get("YJ_BLOCK_STRIP") or "").strip() in ("1", "true", "yes"):
+            for blk in st._blocks:
+                for store in (blk._forward_pre_hooks, blk._forward_hooks):
+                    for hid in list(store.keys()):
+                        if hid not in ours:
+                            store.pop(hid, None)
+            print("[block] 已按 YJ_BLOCK_STRIP 清除残留 hook", file=sys.stderr, flush=True)
+
+    on_status(f"block 接管完成 · {st.resident} 块常驻 · 预取 开 · 上游 hook 摘除 {removed}")
+    return st
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--job", required=True)
@@ -236,7 +397,11 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--image", action="append", default=[])
     ap.add_argument("--last-frame", default=None)
-    ap.add_argument("--offload", default="auto")
+    ap.add_argument("--offload", default="auto", help="none/model/stream/blocks；blocks = 自己管 block（pinned + 每步搬运）")
+    ap.add_argument(
+        "--block-resident", type=int, default=0,
+        help="自己管 block 时留几块常驻显存（0 = 按空闲显存自动算）",
+    )
     ap.add_argument("--text-encoder", default="bf16")
     args = ap.parse_args()
 
@@ -274,7 +439,15 @@ def main() -> None:
         weights, sub = pick_weights(Path(args.model), None)
         base = pick_base(args.base_model)
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
-        offload = plan_offload(args.offload, vram_gb)
+        _raw = (args.offload or "auto").strip().lower()
+        # 主干 16.2 GB + 采样激活约 4 GB：24 GB 以上整块放得下，
+        # 交给上游的组件级 offload 更省事；24 GB 以下放不下，就自己管 block。
+        want_blocks = _raw in ("blocks", "block") or (_raw in ("", "auto") and vram_gb < 24)
+        # 上游只认 none / model / stream。要自己管 block 时先让它走最省的 stream
+        # 把权重落到 CPU，接管完再把它的 hook 摘掉 —— 直接传 none 会在加载阶段
+        # 就 OOM（主干 16.2 GB + 文本编码器 74.5 GB 一起上卡）。
+        offload = "stream" if want_blocks else plan_offload(args.offload, vram_gb, _ram_gb())
+        label = "blocks" if want_blocks else offload
         steps = int(args.steps or os.environ.get("YJ_FLASH_STEPS", "6"))
         if steps not in (4, 6, 8):
             # 上游只在 4/6/8 三档上训过（两段条件的时间表按步数定），
@@ -287,7 +460,7 @@ def main() -> None:
 
         write_status(
             status, status="processing", progress=0.04,
-            message=(f"加载主干 {sub or weights.name} / offload={offload} / "
+            message=(f"加载主干 {sub or weights.name} / offload={label} / "
                      f"{width}×{height} / {frames} 帧 / {steps} 步 / {_tri}"),
         )
 
@@ -309,6 +482,48 @@ def main() -> None:
         )
         tick.stop()
         loaded = time.time() - t0
+
+        # 自己管 block：pinned 内存 + 每步搬运 + 异步预取。
+        #
+        # 上游的 `stream` 是整块换进换出、没有页锁定缓冲、也不预取，
+        # 12 GB 卡上跑 16.2 GB 主干时，搬运和计算是串行的，每一块都要等。
+        _st = None
+        if want_blocks:
+            _st = takeover_blocks(
+                pipe,
+                torch,
+                lambda m: write_status(status, status="processing", progress=0.53, message=m),
+                resident=int(args.block_resident or 0),
+            )
+            if _st is None:
+                write_status(
+                    status, status="processing", progress=0.53,
+                    message="block 接管未生效，继续用上游 stream（结果不受影响，只是慢）",
+                )
+
+        # 精度与注意力：TF32 对 Ampere+ 是「几乎免费」的一档（矩阵乘尾数 19 位），
+        # VAE 解码与一切 fp32 算子都受益，对画质的影响肉眼不可见。
+        #
+        # 注意力后端**只有显式要求时才换**：HyperFlow 的管线自己绑了 hybrid
+        # attention（VDN 的核心就是那个稀疏结构），默认不动它；
+        # 想试 SageAttention 就设 YJ_FLASH_ATTN=sage,flash,cudnn。
+        _tf32 = False
+        _attn = "upstream"
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from wan_worker import apply_attention_backend, enable_tf32  # noqa: PLC0415
+
+            _tf32 = enable_tf32(torch)
+            want = [s.strip() for s in (os.environ.get("YJ_FLASH_ATTN") or "").split(",") if s.strip()]
+            if want:
+                _attn = apply_attention_backend(pipe, want)
+        except Exception as e:  # noqa: BLE001
+            print(f"[flash] 精度/注意力设置未生效：{e!r}", file=sys.stderr, flush=True)
+
+        write_status(
+            status, status="processing", progress=0.55,
+            message=f"管线就绪（{loaded:.0f}s）· TF32 {'开' if _tf32 else '关'} · attn {_attn}",
+        )
 
         from diffusers.utils import load_image  # noqa: PLC0415
 
@@ -340,11 +555,17 @@ def main() -> None:
 
         size_mb = round(dest.stat().st_size / 1048576, 2)
         peak = torch.cuda.max_memory_allocated() / 2**30
+        extra = ""
+        if _st is not None:
+            s = _st.stats()
+            extra = (f" / block {s['loads']} 换入 · {s['evictions']} 换出 · "
+                     f"搬运 {s['movedGB']} GB · 常驻 {s['resident']}")
         write_status(
             status, status="succeeded", progress=1.0,
             url=f"http://127.0.0.1:{args.port}/files/{dest.name}",
             message=(f"完成（{size_mb} MB / {width}x{height} / {frames / FPS:.2f}s / "
-                     f"{kind} / {steps} 步 / 加载 {loaded:.0f}s / 峰值 {peak:.1f} GiB）"),
+                     f"{kind} / {steps} 步 / 加载 {loaded:.0f}s / 峰值 {peak:.1f} GiB / "
+                     f"offload {label} / TF32 {'开' if _tf32 else '关'}{extra}）"),
         )
     except Exception as e:  # noqa: BLE001
         if tick is not None:

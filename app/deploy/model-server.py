@@ -1160,6 +1160,15 @@ def _flash_worker_path():
     return str(ROOT / "flash_worker.py")
 
 
+def _vdn_worker_path():
+    """VDN-H3 的 worker。它要连同 `deploy/vdn/`（vendored 推理层）一起用，
+    所以路径只认 `.py` —— `.pyc` 单独拷过去会找不到同级的 `vdn/`。"""
+    p = ROOT / "vdn_worker.py"
+    if p.is_file():
+        return str(p)
+    return str(ROOT / "vdn_worker.py")
+
+
 VIDEO_LONG_SIDE = {"480p": 832, "720p": 1344, "1080p": 1920, "1440p": 2560}
 
 # 尾帧能不能吃，取决于 worker 走哪条路线：
@@ -1252,6 +1261,13 @@ def _submit_video_locked(body):
         "h3": _v, "minimax": _v, "minimax-h3": _v,
         "minimax-h3-base": _v, "h3-base": _v, "video": _v,
     }
+    # VDN-H3 档的别名。客户端目录里 `servedAs` 就是 `vdn-h3`，
+    # 而 `system.ts` 的 `videoPack()` 也返回这个名字 —— 两边必须能落到同一份权重。
+    # 放在 flash 之前：两个都装了时，客户端首选是 VDN-H3（8 GB 起，帧规则也更宽）。
+    vdn_home = vdn_dir()
+    if vdn_home:
+        for k in ("vdn", "vdn-h3", "vdn-minimax-h3", "openvdn"):
+            alias[k] = vdn_home
     # HyperFlow 档的别名。画布下拉里写的是 `hyperflow-h3-flash`，
     # 这个名字必须能落到本地那份权重上，否则选了它只会报「权重未就绪」。
     flash_home = flash_dir()
@@ -1265,13 +1281,17 @@ def _submit_video_locked(body):
             alias[k] = small_video_dir()
     model = _resolve_repo(body.get("model"), _v or VIDEO_DEFAULT, alias)
 
-    # 走哪条 worker：三条路线的帧规则、加载方式和产物封装都不一样。
+    # 走哪条 worker：四条路线的帧规则、加载方式和产物封装都不一样。
+    #   vdn    —— VDN-H3（OpenVDN 8 步蒸馏 + diffusers 格式主干，音画同出）
     #   flash  —— HyperFlow H3 Flash（INT8 主干 + MiniMax-H3 组件，音画同出）
     #   small  —— Wan2.2-TI2V-5B + GGUF（12 GB 消费卡）
     #   其余   —— H3-NF4 / DiffSynth
     small = _is_small(model)
     flash = _is_flash(model)
-    if flash:
+    vdn = _is_vdn(model)
+    if vdn:
+        worker = _vdn_worker_path()
+    elif flash:
         worker = _flash_worker_path()
     elif small:
         worker = _wan_worker_path()
@@ -1288,6 +1308,19 @@ def _submit_video_locked(body):
         "--variant", str(body.get("variant") or "auto"),
         "--steps", str(body.get("steps") or 0),
     ]
+    if vdn:
+        # VDN-H3 要三样东西，一个都不能靠 worker 自己猜：
+        #   --model        h3-base（transformer/ vae/ audio_vae/）
+        #   --checkpoint   蒸馏 adapter（缺了就是 50 步 dense 基线）
+        #   --text-encoder 文本编码器根（bf16 Qwen3VL，60 GB 级，独立进程加载）
+        # 猜错的后果不是报错，是「加载了另一个目录的 VAE、画面糊但能出片」。
+        _base, _ckpt, _enc = vdn_ready()
+        args += ["--checkpoint", _ckpt, "--text-encoder", _enc]
+        # 显存策略：默认 auto（worker 按 exec_plan.plan() 自己选），
+        # 客户端可显式指定 none/block/disk 用于排障 ——
+        # 「明明 24 GB 卡却跑得像 8 GB」这类问题，第一个要看的就是它落在哪一档。
+        if body.get("offload"):
+            args += ["--offload", str(body["offload"])]
     if flash:
         # 组件目录必须显式给：worker 自己扫盘时认的是 env 与 /root/models 下的固定名，
         # 而 www 面板可能把它下到了别处（YJ_FLASH_BASE）。服务端知道就直说。
@@ -1300,6 +1333,10 @@ def _submit_video_locked(body):
         g = _gguf_in(Path(small_video_dir()))
         if g is not None:
             args += ["--gguf", str(g)]
+        # 客户端可以显式指定 offload 档（排障 / 低显存强制流式）；
+        # 不给则由 worker 按**空闲显存预算**自己选，那是更准的判据。
+        if body.get("offload"):
+            args += ["--offload", str(body["offload"])]
     if body.get("seed") not in (None, ""):
         args += ["--seed", str(body["seed"])]
     # 同样把收到的规格参数记一行：视频这条链上「时长/分辨率没生效」的投诉，
@@ -1312,17 +1349,30 @@ def _submit_video_locked(body):
     )
 
     unsupported = []
+    # ---- 首帧 / 尾帧 / 参考图：按后端分流 ----
+    #
+    # 2026-11-30 之前 VDN 这一档是「收下但不用」，回执里挂 `keyframes`。
+    # 那个结论已经作废：按 safetensors 头部逐张量核对，NVFP4 单文件里**带完整视觉塔**
+    # （`visual.*` 27 块 + deepstack mergers，1.191 GB 原样 BF16），
+    # 带图请求只需多实化这 1.19 GB，语言层照旧逐层搬运 —— 内存线不动。
+    #
+    # 语义由 `vdn_worker.keyframe_request()` 折叠：
+    #   尾帧 → fl2va/l2va；单图 → i2va；≥2 图无尾帧 → ref2va。
+    # 所以这里和其它后端一样，把图落盘再 append，不再特判。
+    # 首帧 / 尾帧 / 参考图：按后端分流。`clamped` 在这里先建，因为图片数量
+    # 也可能被收窄，回执要和时长/分辨率一起发出去。
+    clamped = {}
     tail = body.get("last_frame") or body.get("tail_image")
     if isinstance(tail, str) and tail.startswith("data:"):
         tp = OUT / f"tail_{job_id}.png"
         _decode_data_url(tail).save(tp)
         args += ["--last-frame", str(tp)]
         # Wan2.2-TI2V-5B 这条管线只吃首帧；H3 的 DiffSynth 路线才真支持首尾帧
-        if not small and not VIDEO_LAST_FRAME:
+        if not vdn and not small and not VIDEO_LAST_FRAME:
             # 收下这张图是为了「日志里能证明客户端确实发过来了」，
             # 但这条链路用不上它 —— 回执里说清楚，客户端会把它挂成一条可见提示。
             unsupported.append("last_frame")
-        if small:
+        if not vdn and small:
             unsupported.append("last_frame")
 
     imgs = body.get("image")
@@ -1333,6 +1383,10 @@ def _submit_video_locked(body):
         p = OUT / f"ref_{job_id}_{i}.png"
         _decode_data_url(one).save(p)
         args += ["--image", str(p)]
+    # 参考图超过 3 张时**要说**：静默丢掉前 3 张之外的是「说了假话」
+    total_imgs = len(body.get("image")) if isinstance(body.get("image"), list) else (1 if imgs else 0)
+    if total_imgs > 3:
+        clamped["refImages"] = {"want": total_imgs, "max": 3}
 
     # 视频独占显存：先把语音请出去。子进程一退出显存就彻底还回去，
     # 所以这里不需要「跑完再恢复」的补偿逻辑 —— 语音下次要出声会自己重载。
@@ -1352,7 +1406,6 @@ def _submit_video_locked(body):
     # 参数被后端硬性收窄时必须回话。
     # Wan 这条链路上限 121 帧（24 fps ≈ 5.04 秒），而画布的时间轨是 1–30 秒连续可选 ——
     # 用户拖到 10 秒、出片只有 5 秒，如果回执不说，现象就是「时长参数没生效」。
-    clamped = {}
     if small:
         want_dur = float(body.get("duration") or body.get("seconds") or 5)
         max_dur = 121 / 24.0
@@ -1365,6 +1418,16 @@ def _submit_video_locked(body):
         # 不说清楚就是「时长参数没生效」。
         want_dur = float(body.get("duration") or body.get("seconds") or 5)
         lo, hi = FLASH_MIN_FRAMES / 24.0, FLASH_MAX_FRAMES / 24.0
+        if want_dur < lo - 0.01:
+            clamped["durationSec"] = {"want": want_dur, "min": round(lo, 2)}
+        elif want_dur > hi + 0.01:
+            clamped["durationSec"] = {"want": want_dur, "max": round(hi, 2)}
+    elif vdn:
+        # VDN-H3 的帧规则是 `17n + 5`，124（5.17 s）到 345（14.38 s）。
+        # 画布的时间轨是 1–30 秒连续可选，两头都会被 worker 收窄 ——
+        # 不说就是「拖到 20 秒，出来 14 秒」这种无声失真。
+        want_dur = float(body.get("duration") or body.get("seconds") or 5)
+        lo, hi = VDN_MIN_FRAMES / 24.0, VDN_MAX_FRAMES / 24.0
         if want_dur < lo - 0.01:
             clamped["durationSec"] = {"want": want_dur, "min": round(lo, 2)}
         elif want_dur > hi + 0.01:
@@ -1594,6 +1657,11 @@ def _video_ready(p: str) -> bool:
         return True
     if _is_flash(p):
         return True
+    if _is_vdn(p):
+        # 它的判据在 `vdn_ready()` 里（h3-base 三分量 + 蒸馏 adapter + 编码器），
+        # 不套 `VIDEO_MIN_BYTES`：那份 29.2 GB 门槛是给 H3-NF4 单包定的，
+        # 而 vdn 的主干和组件分散在多个目录，拿单包体积判会把「装好了」判成「没装」。
+        return bool(vdn_dir())
     return _has_weights(p) and _dir_bytes(str(p), VIDEO_MIN_BYTES) >= VIDEO_MIN_BYTES
 
 
@@ -1807,6 +1875,133 @@ def _is_flash(p) -> bool:
     return ap == ar or ap.startswith(ar + os.sep)
 
 
+# ---------------------------------------------------------------------------
+# VDN-H3 —— 参考项目 FlashML-org/FreeVideo 跑的那一套（OpenVDN 8 步蒸馏）
+#
+# 和 HyperFlow 不是「同一个模型的另一个量化档」，是两条栈：
+#   · 主干是 diffusers 格式的 `h3-base/transformer/`（14 个分片，bf16 66.7 GB）
+#     + `stage-dmd-step-250/` 蒸馏 adapter（8 步轨迹，不是量化档）
+#   · 注意力是 OpenVDN 自己的 hybrid attention + DeltaNet 线性扫描
+#   · 文本编码独立进程（`deploy/vdn_worker.py` fork 出去，跑完即退）
+# 所以它必须走自己的 worker（`vdn_worker.py`），不能复用 flash_worker。
+#
+# 目录布局（客户端下载器与官方仓库一致）：
+#   <VDN_ROOT>/h3-base/transformer/     主干 14 分片
+#   <VDN_ROOT>/h3-base/vae/             视频 VAE
+#   <VDN_ROOT>/h3-base/audio_vae/       音频 VAE
+#   <VDN_ROOT>/stage-dmd-step-250/      蒸馏 adapter
+# 文本编码器在 MiniMax-H3 那份里（text_encoder/ + processor/），与 h3-base 分开。
+VDN_ROOT = Path(
+    os.environ.get("YJ_VDN_DIR")
+    or (Path(os.environ.get("YJ_LOCAL_MODELS") or "/root/models") / "vdn-h3")
+)
+VDN_BASE_NAME = "h3-base"
+VDN_CKPT_NAME = "stage-dmd-step-250"
+# 主干 bf16 是 66.71 GB（14 分片，十进制）。门槛取 60 GB：
+# 半截分片不能被判成 ready；也别按标称 67 卡死 —— 上游重新导出会挪动几十 MB。
+# 单位同样是十进制 GB，与 FLASH_MIN_BYTES 同口径（那边踩过 1024**3 的坑）。
+VDN_MIN_BYTES = int(float(os.environ.get("YJ_VDN_MIN_GB", "60.0")) * 1e9)
+# NVFP4 编码器单文件标称 15.69 GB。门槛 14 GB —— 半截文件不能被判成可用，
+# 但也不按 15.69 卡死（上游重新量化会挪几十 MB）。十进制 GB。
+VDN_NVFP4_MIN_BYTES = int(14.0e9)
+# 帧规则与上游一致：17n+5，124（5.17 s）到 345（14.38 s，8nfe.yaml 的默认）
+VDN_MIN_FRAMES, VDN_MAX_FRAMES = 124, 345
+
+
+def _vdn_base_ok(d: Path) -> tuple[bool, str]:
+    """h3-base 三个组件齐不齐。返回 (ok, 缺的那件)。
+
+    真看文件，不看标记：`transformer/` 目录存在但分片没收全，
+    是「加载到第 9 个分片才报 KeyError」的那种失败，最耗排查时间。
+    """
+    try:
+        t = d / "transformer"
+        if not (t / "config.json").is_file():
+            return False, "transformer/config.json"
+        # 分片命名带 -0000N-of-000MM；只要第一片在，且 config 里写的分片数与之一致
+        shards = sorted(t.glob("diffusion_pytorch_model-*-of-*.safetensors"))
+        if not shards:
+            return False, "transformer/*.safetensors"
+        for part in ("vae", "audio_vae"):
+            if not (d / part / "config.json").is_file():
+                return False, f"{part}/config.json"
+    except OSError as e:
+        return False, repr(e)
+    return True, ""
+
+
+def vdn_find_nvfp4(encoder_root) -> str:
+    """在 `MiniMax-H3/` 下找 NVFP4 编码器单文件，找不到返回空串。
+
+    两种落盘路径都要认：新下载器剥掉了仓库里的 `text_encoders/` 这一层，
+    旧路径（已装机用户）多一层。判据只看**文件是否够大**，
+    不靠文件名 —— 换个量化版本时文件名会变，但「15 GB 级的单文件」不会。
+    """
+    if not encoder_root:
+        return ""
+    root = Path(str(encoder_root))
+    for cand in (root / "text_encoder", root / "text_encoder" / "text_encoders"):
+        if not cand.is_dir():
+            continue
+        best = ""
+        best_n = 0
+        for f in sorted(cand.glob("*.safetensors")):
+            try:
+                n = f.stat().st_size
+            except OSError:
+                continue
+            if n > VDN_NVFP4_MIN_BYTES and n > best_n:
+                best, best_n = str(f), n
+        if best:
+            return best
+    return ""
+
+
+def vdn_ready() -> tuple[str, str, str]:
+    """(h3-base, 蒸馏 adapter, 文本编码器根)。任一不齐返回空串 —— 真看文件。"""
+    base = VDN_ROOT / VDN_BASE_NAME
+    ok, _missing = _vdn_base_ok(base)
+    if not ok:
+        return "", "", ""
+    if _dir_bytes(str(base), VDN_MIN_BYTES) < VDN_MIN_BYTES:
+        return "", "", ""
+    ckpt = VDN_ROOT / VDN_CKPT_NAME
+    if not any(ckpt.glob("*.safetensors")) and not (ckpt / "diffusion_pytorch_model.safetensors").is_file():
+        # 没有蒸馏 adapter 也能跑，但那是 50 步的 dense 基线：慢十倍而且
+        # 不是训练过的轨迹。宁可不判 ready，也不让用户以为「点一下就是 8 步」。
+        return "", "", ""
+    # 文本编码器根：要有 processor/（分词器）。权重可以是
+    #   · NVFP4 单文件（15.69 GB，`deploy/encode_nvfp4.py` 逐层反量化）
+    #   · bf16 目录（62 GB，官方 encode_prompt.py 一次性加载）
+    # 后者在 32 GB 内存的机器上跑不起来，所以有 NVFP4 就优先它 ——
+    # 但**只要 processor 在就算 ready**，不能因为少了量化版就把整档判死。
+    for cand in (VDN_ROOT / "MiniMax-H3", FLASH_BASE):
+        if not (cand / "processor").is_dir():
+            continue
+        if not (cand / "text_encoder").is_dir():
+            continue
+        if vdn_find_nvfp4(cand) or any((cand / "text_encoder").glob("*.safetensors")):
+            return str(base), str(ckpt), str(cand)
+    return "", "", ""
+
+
+def vdn_dir() -> str:
+    return vdn_ready()[0]
+
+
+def _is_vdn(p) -> bool:
+    """这个路径是不是 VDN-H3 档（分叉 worker / 帧规则）。
+
+    判据是**路径落在 VDN_ROOT 下**，不是「目录名里有 vdn」——
+    后者会让 `…/vdn-h3-old/` 这种残留目录抢走后端选择。
+    """
+    if not p:
+        return False
+    ap = os.path.abspath(str(p))
+    ar = os.path.abspath(str(VDN_ROOT))
+    return ap == ar or ap.startswith(ar + os.sep)
+
+
 def _scan_video_dirs():
     """按 `run.sh pick_video` 的判据扫盘，返回第一个**能加载**的视频权重目录。"""
     for base in (
@@ -1846,6 +2041,13 @@ def video_model():
     """
     if _video_ready(VIDEO_MODEL):
         return VIDEO_MODEL
+    # VDN-H3 压在最前：它是客户端 `videoPack()` 的首选档，
+    # 帧规则更宽（124–345 帧 / 音画同出），而且 8 步蒸馏比 50 步 H3 快一个量级。
+    # 「装了哪份就用哪份」在这儿不会打架 —— flash 与 vdn 同时装时，
+    # 用户要的是快出片，不是省显存。
+    vdn = vdn_dir()
+    if vdn:
+        return vdn
     flash = flash_dir()
     if flash and _vram_gb() >= 24:
         return flash
@@ -1933,8 +2135,17 @@ class Handler(BaseHTTPRequestHandler):
             # 而 `wan2.2-ti2v-5b` 这种短名才是画布下拉里的选项。
             # 客户端据此决定「这台机器上到底有哪些模型可选」——
             # 列一堆装不上的名字，用户选中后必然失败（以前就是这样）。
-            smallv = _is_small(video_model())
-            flashv = _is_flash(video_model())
+            # 视频档的短名要和**实际选中的那份权重**对应，不能靠「不是 flash 不是
+            # small 就当 minimax-h3」推 —— VDN-H3 装好之后 `video_model()` 返回的是
+            # VDN 目录，它既不是 flash 也不是 small，于是这一行会报 `minimax-h3`。
+            # 后果很具体：客户端目录里写的是 `vdn-h3`（`servedAs`），画布下拉却是
+            # 另一个名字，用户装完 99 GB 在下拉里找不到它，提交的名字还得靠别名兜底。
+            # 顺序与 `video_model()` 的优先级一致：vdn → flash → small → minimax-h3。
+            # `video_model()` 会 stat 权重目录，只调一次（这个接口可能被面板轮询）。
+            _vm = video_model()
+            vdnv = _is_vdn(_vm)
+            smallv = _is_small(_vm)
+            flashv = _is_flash(_vm)
             img_models = []
             # 低显存档排在前面 = 默认选中它。它装了就一定比 2.1 更适合这台机器：
             # 2.1 要 22 GB 内存，装得下不代表跑得动。
@@ -1957,7 +2168,8 @@ class Handler(BaseHTTPRequestHandler):
                 "object": "list",
                 "data": [
                     *img_models,
-                    {"id": ("hyperflow-h3-flash" if flashv
+                    {"id": ("vdn-h3" if vdnv
+                            else "hyperflow-h3-flash" if flashv
                             else "wan2.2-ti2v-5b" if smallv
                             else "minimax-h3"),
                      "object": "model", "owned_by": "local", "kind": "video"},
